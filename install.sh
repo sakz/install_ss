@@ -412,25 +412,25 @@ install_oh_my_zsh() {
     sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)"
     git clone https://github.com/zsh-users/zsh-autosuggestions ${ZSH_CUSTOM:-~/.oh-my-zsh/custom}/plugins/zsh-autosuggestions
 }
-install_chinese_locale_debian() {
+install_utf8_locale_debian() {
     apt install -y locales
-    sed -i 's/^# *zh_CN.UTF-8 UTF-8$/zh_CN.UTF-8 UTF-8/' /etc/locale.gen
-    if ! grep -Eq '^zh_CN\.UTF-8[[:space:]]+UTF-8$' /etc/locale.gen; then
-        echo 'zh_CN.UTF-8 UTF-8' >> /etc/locale.gen
+    sed -i 's/^# *en_US\.UTF-8 UTF-8$/en_US.UTF-8 UTF-8/' /etc/locale.gen
+    if ! grep -Eq '^en_US\.UTF-8[[:space:]]+UTF-8$' /etc/locale.gen; then
+        echo 'en_US.UTF-8 UTF-8' >> /etc/locale.gen
     fi
     locale-gen
-    if ! locale -a | grep -qi '^zh_CN\.utf8$'; then
-        echo "中文 UTF-8 环境生成失败"
+    if ! locale -a | grep -qi '^en_US\.utf8$'; then
+        echo "UTF-8 环境生成失败"
         return 1
     fi
-    if ! update-locale LANG=zh_CN.UTF-8 LANGUAGE=zh_CN:zh; then
-        echo "中文 UTF-8 默认环境设置失败"
+    # 镜像的 locale.conf 可能残留未生成的 en_US.UTF-8/LC_ALL，--reset 清掉旧变量避免校验失败
+    if ! update-locale --reset LANG=en_US.UTF-8; then
+        echo "UTF-8 默认环境设置失败"
         return 1
     fi
-    export LANG=zh_CN.UTF-8
-    export LANGUAGE=zh_CN:zh
-    export LC_ALL=zh_CN.UTF-8
-    echo "中文 UTF-8 环境配置完成（重新登录后完全生效）"
+    export LANG=en_US.UTF-8
+    export LC_ALL=en_US.UTF-8
+    echo "UTF-8 环境配置完成（界面保持英文，可正常编辑中文；重新登录后完全生效）"
 }
 install_speedtest_ookla() {
     if [ -f /etc/debian_version ]; then
@@ -897,7 +897,7 @@ do
             timedatectl set-timezone Asia/Shanghai
             add_keys
             apt update
-            install_chinese_locale_debian || { wait_for_menu; continue; }
+            install_utf8_locale_debian || { wait_for_menu; continue; }
             # configure_dns_debian || continue
             apt install vim tmux unzip zip git iptables-persistent lsof tig -y
             install_vnstat_iftop_debian
