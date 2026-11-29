@@ -339,7 +339,14 @@ addCron() {
 addTmpCli() {
     cd /usr/local/bin
     rm -rf transfer-cli tmp
-    tag=0.0.5
+    tag=$(wget -qO- https://api.github.com/repos/sakz/transfer-cli/releases/latest | grep -o '"tag_name": *"[^"]*"' | head -n1 | cut -d'"' -f4)
+    tag=${tag#v}
+    if [ -z "$tag" ]; then
+        echo "获取最新版本失败"
+        cd
+        return 1
+    fi
+    echo "最新版本: ${tag}"
     wget https://github.com/sakz/transfer-cli/releases/download/v${tag}/transfer-cli_Linux_x86_64.tar.gz
     tar zxvf transfer-cli_Linux_x86_64.tar.gz
     cp transfer-cli tmp
