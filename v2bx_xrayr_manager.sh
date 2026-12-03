@@ -61,6 +61,7 @@ ${C_BOLD}V2bX / XrayR 管理脚本${C_RESET}
   bash v2bx_xrayr_manager.sh status [v2bx|xrayr]
   bash v2bx_xrayr_manager.sh backup-v2bx
   bash v2bx_xrayr_manager.sh backup-xrayr
+  bash v2bx_xrayr_manager.sh fix-xrayr
   bash v2bx_xrayr_manager.sh help
 
 环境变量:
@@ -75,6 +76,8 @@ ${C_BOLD}V2bX / XrayR 管理脚本${C_RESET}
   status                  默认输出 V2bX 和 XrayR 两个服务状态
   backup-v2bx/backup-xrayr 打包对应配置目录并上传到临时存储
   backup 依赖自定义命令 tmp（上传方式），打包成 /etc/v.zip / /etc/x.zip
+  fix-xrayr               修复旧版 XrayR 菜单脚本里失效的仓库地址
+                           菜单选「更新 XrayR」报 404: command not found 时使用
 EOF
 }
 
@@ -325,6 +328,30 @@ patch_install_script() {
   sed -i "s/wget -q -N/wget -N/g" "$script_path"
 }
 
+patch_xrayr_menu() {
+  local menu="/usr/bin/XrayR"
+
+  [ -f "$menu" ] || return 1
+  grep -q "leaderen/wyx2685-XrayR-release" "$menu" 2>/dev/null || return 1
+
+  # 旧版菜单脚本写死了已删除的仓库地址，升级时 curl 拿回 404 页面被 bash 当脚本执行
+  info "修复 XrayR 菜单脚本中失效的仓库地址"
+  sed -i "s#leaderen/wyx2685-XrayR-release#sakz/wyx2685-XrayR-scripts#g" "$menu"
+  ok "已修复: $menu"
+}
+
+fix_xrayr() {
+  require_root
+
+  [ -f /usr/bin/XrayR ] || die "未找到 /usr/bin/XrayR，请先安装 XrayR"
+
+  if patch_xrayr_menu; then
+    ok "修复完成，现在可以在 XrayR 菜单里执行更新"
+  else
+    ok "XrayR 菜单脚本无失效地址，无需修复"
+  fi
+}
+
 install_panel_script() {
   local kind="$1"
   local version="${2:-}"
@@ -344,6 +371,10 @@ install_panel_script() {
   else
     info "运行 $(service_name "$kind") 安装脚本，安装最新版（需从 GitHub 下载程序包，网络慢时可能需要几分钟，请留意下方进度条）"
     bash "$script_path"
+  fi
+
+  if [ "$kind" = "xrayr" ]; then
+    patch_xrayr_menu || true
   fi
 }
 
@@ -582,6 +613,9 @@ main() {
       ;;
     backup-xrayr)
       backup_config xrayr
+      ;;
+    fix-xrayr)
+      fix_xrayr
       ;;
     *)
       usage
