@@ -70,8 +70,10 @@ ${C_BOLD}V2bX / XrayR 管理脚本${C_RESET}
 
 说明:
   v2bx / xrayr             安装或更新程序，然后覆盖配置目录并重启服务
+                           交互菜单里配置链接留空则只升级程序，不覆盖配置
                            交互菜单安装时会提示输入版本号，留空则安装最新版
                            版本号可带 v 或不带 v，不带时会自动补 v
+                           升级前会备份程序目录，上游下载失败时自动回滚并重启服务
   update-v2bx/update-xrayr 只覆盖配置目录并重启服务
   status                  默认输出 V2bX 和 XrayR 两个服务状态
   backup-v2bx/backup-xrayr 打包对应配置目录并上传到临时存储
@@ -101,6 +103,14 @@ config_dir() {
   case "$1" in
     v2bx) printf "/etc/V2bX" ;;
     xrayr) printf "/etc/XrayR" ;;
+    *) die "未知类型: $1" ;;
+  esac
+}
+
+program_dir() {
+  case "$1" in
+    v2bx) printf "/usr/local/V2bX" ;;
+    xrayr) printf "/usr/local/XrayR" ;;
     *) die "未知类型: $1" ;;
   esac
 }
@@ -352,10 +362,38 @@ fix_xrayr() {
   fi
 }
 
+backup_program_dir() {
+  local kind="$1"
+  local dir backup
+
+  dir="$(program_dir "$kind")"
+  [ -d "$dir" ] || return 0
+
+  require_cmd tar
+  backup="$(mktemp "/tmp/${kind}_program_backup.XXXXXX")"
+  tar -czf "$backup" -C "$(dirname "$dir")" "$(basename "$dir")" || die "备份 $(service_name "$kind") 程序目录失败"
+
+  printf "%s" "$backup"
+}
+
+restore_program_dir() {
+  local kind="$1"
+  local backup="$2"
+  local dir
+
+  [ -f "$backup" ] || return 1
+
+  dir="$(program_dir "$kind")"
+  rm -rf "$dir"
+  tar -xzf "$backup" -C "$(dirname "$dir")" || die "恢复 $(service_name "$kind") 程序目录失败，备份保留在: $backup"
+  rm -f "$backup"
+  ok "$(service_name "$kind") 程序目录已恢复"
+}
+
 install_panel_script() {
   local kind="$1"
   local version="${2:-}"
-  local url script_path
+  local url script_path backup="" rc=0
 
   url="$(install_url "$kind")"
   script_path="/tmp/${kind}_install.sh"
@@ -365,12 +403,31 @@ install_panel_script() {
 
   patch_install_script "$script_path"
 
+  # 上游安装脚本会先删除程序目录再下载，网络失败会导致服务不可用，先留一份可回滚的备份
+  backup="$(backup_program_dir "$kind")"
+  if [ -n "$backup" ]; then
+    info "已备份现有 $(service_name "$kind") 程序目录"
+  fi
+
   if [ -n "$version" ]; then
     info "运行 $(service_name "$kind") 安装脚本，安装指定版本 ${version}（需从 GitHub 下载程序包，网络慢时可能需要几分钟，请留意下方进度条）"
-    bash "$script_path" "$version"
+    bash "$script_path" "$version" || rc=$?
   else
     info "运行 $(service_name "$kind") 安装脚本，安装最新版（需从 GitHub 下载程序包，网络慢时可能需要几分钟，请留意下方进度条）"
-    bash "$script_path"
+    bash "$script_path" || rc=$?
+  fi
+
+  if [ "$rc" -ne 0 ]; then
+    if [ -n "$backup" ]; then
+      warn "安装失败（退出码 ${rc}），恢复升级前的程序并重启服务"
+      restore_program_dir "$kind" "$backup"
+      restart_service "$kind" || true
+    fi
+    die "安装失败，请检查网络后重试"
+  fi
+
+  if [ -n "$backup" ]; then
+    rm -f "$backup"
   fi
 
   if [ "$kind" = "xrayr" ]; then
@@ -474,7 +531,11 @@ run_install_or_update() {
 
   require_root
   install_panel_script "$kind" "$version"
-  apply_config "$kind" "$config_url"
+  if [ -n "$config_url" ]; then
+    apply_config "$kind" "$config_url"
+  else
+    ok "未提供配置链接，跳过配置覆盖，只更新程序"
+  fi
   restart_service "$kind"
   show_status "$kind"
 }
@@ -548,14 +609,12 @@ interactive_menu() {
 
   case "$choice" in
     1)
-      read -r -p "请输入 V2bX 配置 ZIP 链接: " url
-      [ -n "$url" ] || die "配置链接不能为空"
+      read -r -p "请输入 V2bX 配置 ZIP 链接（留空则只升级程序，不覆盖配置）: " url
       version="$(prompt_version v2bx)"
       run_install_or_update v2bx "$url" "$version"
       ;;
     2)
-      read -r -p "请输入 XrayR 配置 ZIP 链接: " url
-      [ -n "$url" ] || die "配置链接不能为空"
+      read -r -p "请输入 XrayR 配置 ZIP 链接（留空则只升级程序，不覆盖配置）: " url
       version="$(prompt_version xrayr)"
       run_install_or_update xrayr "$url" "$version"
       ;;
