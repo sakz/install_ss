@@ -48,6 +48,53 @@ install_block_mail_debian(){
     chmod +x "$script_path"
     "$script_path"
 }
+block_smb_ports_debian(){
+    # 封禁出站 SMB/NetBIOS 相关端口，避免被判定为横向扫描（445 端口被投诉）
+    local -a failed_steps=()
+    local tcp_ports="135,139,445" udp_ports="137,138" cmd chain
+    # 安装规则持久化工具（同时会带上 iptables）
+    if ! command -v netfilter-persistent >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt install -y iptables-persistent >/dev/null \
+            || failed_steps+=("安装 iptables-persistent")
+    fi
+    for cmd in iptables ip6tables; do
+        command -v "$cmd" >/dev/null 2>&1 || continue
+        for chain in OUTPUT FORWARD; do
+            if ! $cmd -C "$chain" -p tcp -m multiport --dports "$tcp_ports" -j REJECT --reject-with tcp-reset 2>/dev/null; then
+                $cmd -I "$chain" 1 -p tcp -m multiport --dports "$tcp_ports" -j REJECT --reject-with tcp-reset \
+                    || failed_steps+=("$cmd $chain TCP 规则")
+            fi
+            if ! $cmd -C "$chain" -p udp -m multiport --dports "$udp_ports" -j DROP 2>/dev/null; then
+                $cmd -I "$chain" 1 -p udp -m multiport --dports "$udp_ports" -j DROP \
+                    || failed_steps+=("$cmd $chain UDP 规则")
+            fi
+        done
+        # 容器内的流量不经过 OUTPUT，需要在 DOCKER-USER 链拦截
+        if $cmd -L DOCKER-USER -n >/dev/null 2>&1; then
+            if ! $cmd -C DOCKER-USER -p tcp -m multiport --dports "$tcp_ports" -j REJECT --reject-with tcp-reset 2>/dev/null; then
+                $cmd -I DOCKER-USER 1 -p tcp -m multiport --dports "$tcp_ports" -j REJECT --reject-with tcp-reset \
+                    || failed_steps+=("$cmd DOCKER-USER TCP 规则")
+            fi
+            if ! $cmd -C DOCKER-USER -p udp -m multiport --dports "$udp_ports" -j DROP 2>/dev/null; then
+                $cmd -I DOCKER-USER 1 -p udp -m multiport --dports "$udp_ports" -j DROP \
+                    || failed_steps+=("$cmd DOCKER-USER UDP 规则")
+            fi
+        fi
+    done
+    # 持久化，重启后仍生效
+    if command -v netfilter-persistent >/dev/null 2>&1; then
+        netfilter-persistent save >/dev/null || failed_steps+=("保存防火墙规则")
+    fi
+    if [ ${#failed_steps[@]} -gt 0 ]; then
+        local failed_text="" failed_step
+        for failed_step in "${failed_steps[@]}"; do
+            failed_text="${failed_text}${failed_text:+、}${failed_step}"
+        done
+        echo "SMB/NetBIOS 端口封禁未完成，失败步骤：${failed_text}"
+        return 1
+    fi
+    echo "已封禁出站 TCP ${tcp_ports}（SMB/RPC/NetBIOS）与 UDP ${udp_ports}（NetBIOS），规则已持久化"
+}
 configure_dns_debian(){
     if systemctl is-active --quiet systemd-resolved 2>/dev/null; then
         mkdir -p /etc/systemd/resolved.conf.d
@@ -567,12 +614,28 @@ install_oh_my_zsh_debian() {
     echo "oh my zsh 安装完成，已设为默认 shell（重新登录后生效），默认主题已修改为 risto，已禁用自动更新，已安装 zsh-autosuggestions 插件"
 }
 open_bbr() {
-    echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
-    echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
+    local sysctl_conf="/etc/sysctl.conf" cc qdisc
+    # 预加载 bbr 模块（内核已内置时忽略失败）
+    modprobe tcp_bbr 2>/dev/null
+    if ! sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+        echo "当前内核不支持 BBR（可用算法：$(sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null)）"
+        return 1
+    fi
+    # 备份并清理旧配置，避免重复执行时不断追加
+    [ -f "$sysctl_conf" ] && cp -a "$sysctl_conf" "${sysctl_conf}.bak"
+    sed -i -E '/^[[:space:]]*net\.core\.default_qdisc[[:space:]]*=/d; /^[[:space:]]*net\.ipv4\.tcp_congestion_control[[:space:]]*=/d' "$sysctl_conf" 2>/dev/null
+    printf '%s\n' "net.core.default_qdisc=fq" "net.ipv4.tcp_congestion_control=bbr" >> "$sysctl_conf"
     sysctl -p
     sysctl net.ipv4.tcp_available_congestion_control
-    lsmod | grep bbr
-    echo "BBR启动成功！"
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)
+    qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null)
+    if [ "$cc" = "bbr" ]; then
+        lsmod | grep bbr
+        echo "BBR启动成功！拥塞控制算法：$cc，队列调度算法：$qdisc"
+    else
+        echo "BBR启动失败！当前拥塞控制算法：${cc:-未知}（需要 4.9 以上内核，Debian 11~13 默认满足）"
+        return 1
+    fi
 }
 install_node_pm2() {
     local -a failed_steps=()
@@ -726,6 +789,7 @@ do
     echo '44: 安装pfmgr端口转发管理器'
     echo '45: 磁盘占用目录排行（按直属文件大小）'
     echo '46: 安装zsh并设为默认shell'
+    echo '47: 封禁SMB/NetBIOS出站端口（防扫描投诉）'
     echo 'q: 退出安装脚本'
     read -p "输入你的选择：" choice
     case $choice in
@@ -917,6 +981,7 @@ do
             ulimit
             open_bbr
             add_swap
+            block_smb_ports_debian || { wait_for_menu; continue; }
             read -p "是否安装封禁邮件功能？(y/N)：" block_mail_choice
             if [[ "$block_mail_choice" =~ ^[Yy]$ ]]; then
                 install_block_mail_debian || { wait_for_menu; continue; }
@@ -940,6 +1005,9 @@ do
         ;;
         46)
             install_zsh_default_shell || { wait_for_menu; continue; }
+        ;;
+        47)
+            block_smb_ports_debian || { wait_for_menu; continue; }
         ;;
         *)
             echo '退出脚本！'
